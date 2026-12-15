@@ -1,0 +1,103 @@
+name: TokOps Issue Agent
+
+on:
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  trigger-tokops:
+    if: github.event.label.name == 'tokops' || contains(github.event.issue.labels.*.name, 'tokops')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Full Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Archive Repository Snapshot & Generate Tree
+        run: |
+          tar --exclude='.git' --exclude='node_modules' --exclude='.venv' --exclude='dist' --exclude='build' -czf /tmp/tokops-snapshot.tar.gz .
+          find . -maxdepth 5 -not -path '*/.git*' -not -path '*/node_modules*' -not -path '*/.venv*' | sort > /tmp/project_structure.txt
+
+      - name: Upload Snapshot to S3 via TokOps Presign
+        id: presign
+        run: |
+          API_URL="${{ secrets.TOKOPS_API_URL || 'https://api.tokops.ai' }}"
+          PRESIGN=$(curl -sS -f -X POST "$API_URL/api/v1/github/actions/presign-snapshot" \
+            -H "Content-Type: application/json" \
+            -H "x-tokops-key: ${{ secrets.TOKOPS_API_KEY }}" \
+            -d "$(jq -n --arg repo "${{ github.repository }}" --argjson run_id "${{ github.run_id }}" '{repo_full_name: $repo, github_run_id: $run_id}')")
+
+          UPLOAD_URL=$(echo "$PRESIGN" | jq -r '.upload_url')
+          S3_KEY=$(echo "$PRESIGN" | jq -r '.s3_snapshot_key')
+
+          curl -sS -f -X PUT "$UPLOAD_URL" \
+            -H "Content-Type: application/gzip" \
+            --data-binary "@/tmp/tokops-snapshot.tar.gz"
+
+          echo "s3_snapshot_key=$S3_KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Submit Issue & Snapshot to TokOps
+        id: execute
+        run: |
+          API_URL="${{ secrets.TOKOPS_API_URL || 'https://api.tokops.ai' }}"
+          PROJ_TREE=$(cat /tmp/project_structure.txt)
+          PAYLOAD=$(jq -n \
+            --arg repo "${{ github.repository }}" \
+            --argjson issue_id "${{ github.event.issue.id }}" \
+            --argjson issue_number "${{ github.event.issue.number }}" \
+            --arg issue_title "${{ github.event.issue.title }}" \
+            --arg issue_body "${{ github.event.issue.body || '' }}" \
+            --arg branch "${{ github.event.repository.default_branch }}" \
+            --argjson run_id "${{ github.run_id }}" \
+            --argjson run_attempt "${{ github.run_attempt }}" \
+            --arg s3_key "${{ steps.presign.outputs.s3_snapshot_key }}" \
+            --arg tree "$PROJ_TREE" \
+            '{
+              repo_full_name: $repo,
+              issue_id: $issue_id,
+              issue_number: $issue_number,
+              issue_title: $issue_title,
+              issue_body: $issue_body,
+              branch: $branch,
+              github_run_id: $run_id,
+              github_run_attempt: $run_attempt,
+              s3_snapshot_key: $s3_key,
+              project_structure: $tree,
+              task_type: "issue_implementation",
+              require_user_approval: true
+            }')
+
+          RESP=$(curl -sS -f -X POST "$API_URL/api/v1/github/actions/execute" \
+            -H "Content-Type: application/json" \
+            -H "x-tokops-key: ${{ secrets.TOKOPS_API_KEY }}" \
+            -d "$PAYLOAD")
+
+          echo "execution_id=$(echo "$RESP" | jq -r '.execution_id')" >> "$GITHUB_OUTPUT"
+          echo "job_id=$(echo "$RESP" | jq -r '.job_id')" >> "$GITHUB_OUTPUT"
+
+      - name: Poll TokOps Job Status
+        run: |
+          JOB_ID="${{ steps.execute.outputs.job_id }}"
+          API_URL="${{ secrets.TOKOPS_API_URL || 'https://api.tokops.ai' }}"
+          for i in $(seq 1 60); do
+            RESP=$(curl -sS -f "$API_URL/api/v1/job-status?job_id=$JOB_ID" \
+              -H "x-tokops-key: ${{ secrets.TOKOPS_API_KEY }}")
+            STATUS=$(echo "$RESP" | jq -r '.status')
+            echo "Poll $i: status=$STATUS"
+            if [ "$STATUS" = "awaiting_approval" ] || [ "$STATUS" = "done" ]; then
+              echo "TokOps execution ${{ steps.execute.outputs.execution_id }} is ready ($STATUS). Open TokOps in VS Code to review diff and approve branch/commit/push." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            elif [ "$STATUS" = "failed" ] || [ "$STATUS" = "cancelled" ] || [ "$STATUS" = "timeout" ]; then
+              echo "$RESP" | jq .
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "Timed out waiting for TokOps job $JOB_ID"
+          exit 1
