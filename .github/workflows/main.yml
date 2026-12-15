@@ -27,7 +27,7 @@ jobs:
       - name: Upload Snapshot to S3 via TokOps Presign
         id: presign
         run: |
-          API_URL="${{ secrets.TOKOPS_API_URL || 'https://api.tokops.ai' }}"
+          API_URL="${{ secrets.TOKOPS_API_URL || 'https://localhost:2050' }}"
           PRESIGN=$(curl -sS -f -X POST "$API_URL/api/v1/github/actions/presign-snapshot" \
             -H "Content-Type: application/json" \
             -H "x-tokops-key: ${{ secrets.TOKOPS_API_KEY }}" \
